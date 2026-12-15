@@ -384,8 +384,9 @@ async function akQuote(sym) {
   const m = j && j.chart && j.chart.result && j.chart.result[0] && j.chart.result[0].meta;
   if (!m || !(+m.regularMarketPrice > 0)) throw new Error('geen koers');
   let px = +m.regularMarketPrice, cur = m.currency;
-  if (cur === 'GBp') { px /= 100; cur = 'GBP'; }
-  const q = { value: px, currency: cur, asOf: m.regularMarketTime ? new Date(m.regularMarketTime * 1000).toISOString() : null, state: m.marketState || null };
+  const raw = px, rawCur = cur, minor = cur === 'GBp' || cur === 'GBX' || cur === 'ZAc' || cur === 'ILA';
+  if (cur === 'GBp' || cur === 'GBX') { px /= 100; cur = 'GBP'; } else if (cur === 'ZAc') { px /= 100; cur = 'ZAR'; } else if (cur === 'ILA') { px /= 100; cur = 'ILS'; }
+  const q = { raw, rawCur, minor, value: px, currency: cur, asOf: m.regularMarketTime ? new Date(m.regularMarketTime * 1000).toISOString() : null, state: m.marketState || null };
   akPxCache.set(sym, { at: Date.now(), q });
   return q;
 }
@@ -413,12 +414,17 @@ function akView(c, own, live) {
   const list = o.list || c.list;
   const koopgrens = o.koopgrens > 0 ? +o.koopgrens : c.koopgrens;
   const lq = live && live[c.ticker];
-  const price = lq ? lq.value : c.price && c.price.value;
+  let price = lq ? lq.value : c.price && c.price.value;
+  let currency = c.currency;
+  if (lq && lq.minor) {   // pence/ZAc/agorot: kies de eenheid waarin de analyse staat (koopgrens of gewogen waarde)
+    const ref = koopgrens > 0 ? koopgrens : (c.fair && c.fair.mid) || c.dcfBase;
+    if (ref > 0 && Math.abs(Math.log(lq.raw / ref)) < Math.abs(Math.log(lq.value / ref))) { price = lq.raw; currency = lq.rawCur; } else currency = lq.currency;
+  }
   const priceLive = !!lq && (lq.state === 'REGULAR' || (lq.asOf && Date.now() - Date.parse(lq.asOf) < 30 * 60 * 1000));
   const priceAt = lq ? lq.asOf : c.price && c.price.asOf;
   const dist = akDist(price, koopgrens);
   const scores = akCalcScores(c, price, koopgrens);
-  return { ...c, list, koopgrens, price, priceLive, priceAt, dist, scores, samen: scores ? scores.totaal : null, status: akStatus(dist), mine: o, hasMine: !!(o.list || o.koopgrens || o.note) };
+  return { ...c, currency, list, koopgrens, price, priceLive, priceAt, dist, scores, samen: scores ? scores.totaal : null, status: akStatus(dist), mine: o, hasMine: !!(o.list || o.koopgrens || o.note) };
 }
 
 function akPriceNote(v) {
@@ -1754,7 +1760,12 @@ function AkPriceChart({ v }) {
   }, [v.ticker]);
   const cur = v.currency;
   const from = Date.now() - years * 365.25 * 86400000;
-  const data = (pts || []).filter(p => p[0] >= from);
+  let scale = 1;   // pence/ZAc/agorot: reken om naar de eenheid van de analyse
+  if (pts && /\.(L|JO|TA)$/.test(v.ticker)) {
+    const ref = v.koopgrens > 0 ? v.koopgrens : v.fair && v.fair.mid, lastPx = pts[pts.length - 1][1];
+    if (ref > 0 && Math.abs(Math.log(lastPx / 100 / ref)) < Math.abs(Math.log(lastPx / ref))) scale = 0.01;
+  }
+  const data = (pts || []).filter(p => p[0] >= from).map(p => [p[0], p[1] * scale]);
   const mid = v.fair && v.fair.mid, kg = v.koopgrens;
   const H = 240, padL = 52, padR = 12, padT = 10, padB = 24;
   let body = null;

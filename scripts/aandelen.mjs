@@ -86,8 +86,9 @@ async function yahooChart(sym) {
         const at = m.regularMarketTime ? new Date(m.regularMarketTime * 1000) : new Date();
         const ageH = (Date.now() - at.getTime()) / 3.6e6;
         let px = +m.regularMarketPrice, cur = m.currency || null;
-        if (cur === 'GBp') { px = px / 100; cur = 'GBP'; }
-        return { value: Math.round(px * 10000) / 10000, currency: cur, asOf: at.toISOString(), live: ageH < 0.5 || (m.marketState === 'REGULAR'),
+        const raw = px, rawCur = cur, minor = cur === 'GBp' || cur === 'GBX' || cur === 'ZAc' || cur === 'ILA';
+        if (cur === 'GBp' || cur === 'GBX') { px = px / 100; cur = 'GBP'; } else if (cur === 'ZAc') { px = px / 100; cur = 'ZAR'; } else if (cur === 'ILA') { px = px / 100; cur = 'ILS'; }
+        return { raw, rawCur, minor, value: Math.round(px * 10000) / 10000, currency: cur, asOf: at.toISOString(), live: ageH < 0.5 || (m.marketState === 'REGULAR'),
           source: 'Yahoo Finance', marketState: m.marketState || null, ageHours: Math.round(ageH * 10) / 10 };
       }
     } catch (e) { /* volgende bron */ }
@@ -135,6 +136,13 @@ async function cmdKoersen() {
     if (!['hot', 'wacht', 'gescreend'].includes(eff.list)) continue;   // afgevallen kan niet hot worden
     const q = await yahooChart(c.ticker);
     if (!q) { out.fouten.push(`${c.ticker}: geen koers`); continue; }
+    // Yahoo geeft sommige beurzen in een kleine eenheid (pence, ZAc, agorot); de analyse kan in de grote of de kleine eenheid staan.
+    // Kies de eenheid die bij de koopgrens/gewogen waarde van de analyse past, zodat koers en waarde nooit 100× uiteenlopen.
+    if (q.minor) {
+      const ref = eff.koopgrens > 0 ? eff.koopgrens : (c.fair && c.fair.mid) || c.dcfBase;
+      if (ref > 0 && Math.abs(Math.log(q.raw / ref)) < Math.abs(Math.log(q.value / ref))) { q.value = q.raw; q.currency = q.rawCur; c.currency = q.rawCur; }
+      else if (q.currency) c.currency = q.currency;
+    }
     c.price = { value: q.value, asOf: q.asOf, live: q.live, source: q.source };
     if (q.currency && !c.currency) c.currency = q.currency;
     const d = distPct(q.value, eff.koopgrens);
