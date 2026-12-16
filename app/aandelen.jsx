@@ -384,8 +384,9 @@ async function akQuote(sym) {
   const m = j && j.chart && j.chart.result && j.chart.result[0] && j.chart.result[0].meta;
   if (!m || !(+m.regularMarketPrice > 0)) throw new Error('geen koers');
   let px = +m.regularMarketPrice, cur = m.currency;
-  if (cur === 'GBp') { px /= 100; cur = 'GBP'; }
-  const q = { value: px, currency: cur, asOf: m.regularMarketTime ? new Date(m.regularMarketTime * 1000).toISOString() : null, state: m.marketState || null };
+  const raw = px, rawCur = cur, minor = cur === 'GBp' || cur === 'GBX' || cur === 'ZAc' || cur === 'ILA';
+  if (cur === 'GBp' || cur === 'GBX') { px /= 100; cur = 'GBP'; } else if (cur === 'ZAc') { px /= 100; cur = 'ZAR'; } else if (cur === 'ILA') { px /= 100; cur = 'ILS'; }
+  const q = { raw, rawCur, minor, value: px, currency: cur, asOf: m.regularMarketTime ? new Date(m.regularMarketTime * 1000).toISOString() : null, state: m.marketState || null };
   akPxCache.set(sym, { at: Date.now(), q });
   return q;
 }
@@ -413,12 +414,17 @@ function akView(c, own, live) {
   const list = o.list || c.list;
   const koopgrens = o.koopgrens > 0 ? +o.koopgrens : c.koopgrens;
   const lq = live && live[c.ticker];
-  const price = lq ? lq.value : c.price && c.price.value;
+  let price = lq ? lq.value : c.price && c.price.value;
+  let currency = c.currency;
+  if (lq && lq.minor) {   // pence/ZAc/agorot: kies de eenheid waarin de analyse staat (koopgrens of gewogen waarde)
+    const ref = koopgrens > 0 ? koopgrens : (c.fair && c.fair.mid) || c.dcfBase;
+    if (ref > 0 && Math.abs(Math.log(lq.raw / ref)) < Math.abs(Math.log(lq.value / ref))) { price = lq.raw; currency = lq.rawCur; } else currency = lq.currency;
+  }
   const priceLive = !!lq && (lq.state === 'REGULAR' || (lq.asOf && Date.now() - Date.parse(lq.asOf) < 30 * 60 * 1000));
   const priceAt = lq ? lq.asOf : c.price && c.price.asOf;
   const dist = akDist(price, koopgrens);
   const scores = akCalcScores(c, price, koopgrens);
-  return { ...c, list, koopgrens, price, priceLive, priceAt, dist, scores, samen: scores ? scores.totaal : null, status: akStatus(dist), mine: o, hasMine: !!(o.list || o.koopgrens || o.note) };
+  return { ...c, currency, list, koopgrens, price, priceLive, priceAt, dist, scores, samen: scores ? scores.totaal : null, status: akStatus(dist), mine: o, hasMine: !!(o.list || o.koopgrens || o.note) };
 }
 
 function akPriceNote(v) {
@@ -1715,6 +1721,90 @@ function AkWerkwijze() {
   );
 }
 
+// Koershistorie 5 of 10 jaar (Yahoo, weekkoersen) met koopgrens en gewogen waarde als lijnen, in de handelsvaluta van de analyse.
+const akPriceHistMem = new Map();
+async function akPriceHistory(sym) {
+  const hit = akPriceHistMem.get(sym);
+  if (hit && Date.now() - hit.at < 3600000) return hit.pts;
+  const u = `https://query2.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(sym)}?range=10y&interval=1wk`;
+  const r = await fetch(`${STOCK_API_URL}/via?u=${encodeURIComponent(u)}`);
+  const j = await r.json();
+  const res = j && j.chart && j.chart.result && j.chart.result[0];
+  if (!res) throw new Error('geen koershistorie');
+  const ts = res.timestamp || [];
+  const cl = (res.indicators && res.indicators.quote && res.indicators.quote[0] && res.indicators.quote[0].close) || [];
+  const pts = [];
+  ts.forEach((t, i) => { if (cl[i] > 0) pts.push([t * 1000, cl[i]]); });
+  if (!pts.length) throw new Error('geen koershistorie');
+  akPriceHistMem.set(sym, { at: Date.now(), pts });
+  return pts;
+}
+function AkPriceChart({ v }) {
+  const ref = React.useRef(null);
+  const [w, setW] = akUseState(800);
+  const [years, setYears] = akUseState(5);
+  const [pts, setPts] = akUseState(null);
+  const [err, setErr] = akUseState(false);
+  const [hover, setHover] = akUseState(null);
+  akUseEffect(() => {
+    if (!ref.current) return undefined;
+    const ro = new ResizeObserver(e => setW(Math.max(280, Math.round(e[0].contentRect.width))));
+    ro.observe(ref.current);
+    return () => ro.disconnect();
+  }, [pts]);
+  akUseEffect(() => {
+    let alive = true;
+    setPts(null); setErr(false);
+    akPriceHistory(v.ticker).then(p => { if (alive) setPts(p); }).catch(() => { if (alive) setErr(true); });
+    return () => { alive = false; };
+  }, [v.ticker]);
+  const cur = v.currency;
+  const from = Date.now() - years * 365.25 * 86400000;
+  let scale = 1;   // pence/ZAc/agorot: reken om naar de eenheid van de analyse
+  if (pts && /\.(L|JO|TA)$/.test(v.ticker)) {
+    const ref = v.koopgrens > 0 ? v.koopgrens : v.fair && v.fair.mid, lastPx = pts[pts.length - 1][1];
+    if (ref > 0 && Math.abs(Math.log(lastPx / 100 / ref)) < Math.abs(Math.log(lastPx / ref))) scale = 0.01;
+  }
+  const data = (pts || []).filter(p => p[0] >= from).map(p => [p[0], p[1] * scale]);
+  const mid = v.fair && v.fair.mid, kg = v.koopgrens;
+  const H = 240, padL = 52, padR = 12, padT = 10, padB = 24;
+  let body = null;
+  if (err) body = <div className="ak-empty">Koershistorie kon niet worden geladen.</div>;
+  else if (!pts) body = <div className="ak-empty">Koershistorie laden…</div>;
+  else if (data.length < 2) body = <div className="ak-empty">Te weinig koershistorie.</div>;
+  else {
+    const vals = data.map(p => p[1]).concat([mid, kg].filter(x => x > 0));
+    const lo = Math.min(...vals) * 0.95, hi = Math.max(...vals) * 1.05;
+    const t0 = data[0][0], t1 = data[data.length - 1][0];
+    const x = t => padL + ((t - t0) / (t1 - t0)) * (w - padL - padR);
+    const y = val => padT + (1 - (val - lo) / (hi - lo)) * (H - padT - padB);
+    const path = data.map((p, i) => `${i ? 'L' : 'M'}${x(p[0]).toFixed(1)},${y(p[1]).toFixed(1)}`).join('');
+    const ticks = [0, 1, 2, 3].map(i => lo + ((hi - lo) * i) / 3);
+    const yrs = []; for (let yy = new Date(t0).getFullYear() + 1; yy <= new Date(t1).getFullYear(); yy++) { const t = Date.UTC(yy, 0, 1); if (t >= t0 && t <= t1) yrs.push([yy, t]); }
+    const last = data[data.length - 1][1], first = data[0][1];
+    const hv = hover != null ? data[hover] : null;
+    body = (
+      <svg width={w} height={H} viewBox={`0 0 ${w} ${H}`} role="img" aria-label={`Koers ${years} jaar`}
+        onMouseLeave={() => setHover(null)}
+        onMouseMove={e => { const r = e.currentTarget.getBoundingClientRect(); const t = t0 + ((e.clientX - r.left - padL) / (w - padL - padR)) * (t1 - t0); let b = 0, bd = Infinity; data.forEach((p, i) => { const d = Math.abs(p[0] - t); if (d < bd) { bd = d; b = i; } }); setHover(b); }}>
+        {ticks.map((tk, i) => <g key={i}><line x1={padL} x2={w - padR} y1={y(tk)} y2={y(tk)} stroke="var(--border)" strokeDasharray="2 3" /><text x={padL - 6} y={y(tk) + 4} textAnchor="end" fontSize="11" fill="var(--fg-muted)">{akNum(tk, tk >= 100 ? 0 : 2)}</text></g>)}
+        {yrs.map(([yy, t]) => <text key={yy} x={x(t)} y={H - 6} textAnchor="middle" fontSize="11" fill="var(--fg-muted)">{yy}</text>)}
+        {mid > 0 && <g><line x1={padL} x2={w - padR} y1={y(mid)} y2={y(mid)} stroke="var(--fg-muted)" strokeWidth={1.5} strokeDasharray="6 4" /><text x={w - padR} y={y(mid) - 4} textAnchor="end" fontSize="11" fill="var(--fg-muted)">gewogen waarde {akNum(mid, 0)}</text></g>}
+        {kg > 0 && <g><line x1={padL} x2={w - padR} y1={y(kg)} y2={y(kg)} stroke="#2e8b57" strokeWidth={1.5} strokeDasharray="6 4" /><text x={w - padR} y={y(kg) - 4} textAnchor="end" fontSize="11" fill="#2e8b57">koopgrens {akNum(kg, 0)}</text></g>}
+        <path d={path} fill="none" stroke="var(--accent, #3b6fd4)" strokeWidth={1.8} />
+        {hv && <g><circle cx={x(hv[0])} cy={y(hv[1])} r={4} fill="var(--accent, #3b6fd4)" /><text x={Math.min(Math.max(x(hv[0]), padL + 60), w - padR - 60)} y={padT + 12} textAnchor="middle" fontSize="12" fontWeight="600" fill="var(--fg)">{new Date(hv[0]).toISOString().slice(0, 10)}: {akNum(hv[1], hv[1] >= 100 ? 0 : 2)} {cur}</text></g>}
+      </svg>
+    );
+    body = <>{body}<p className="ak-note" style={{ marginTop: 6 }}>Koers over {years} jaar: {akPct((last / first - 1) * 100)} (weekkoersen, {cur === 'GBp' ? 'pence' : cur}, zonder dividend). De stippellijnen zijn de gewogen waarde en de koopgrens van deze analyse van vandaag, geen historische waarden.</p></>;
+  }
+  return (
+    <section className="ak-card">
+      <h2>Koersverloop <small>{[5, 10].map(n => <button key={n} type="button" onClick={() => setYears(n)} style={{ marginLeft: 6, padding: '1px 8px', borderRadius: 10, border: '1px solid var(--border)', background: years === n ? 'var(--fg)' : 'transparent', color: years === n ? 'var(--surface)' : 'var(--fg)', cursor: 'pointer' }}>{n} jaar</button>)}</small></h2>
+      <div ref={ref} className="ak-res-chart">{body}</div>
+    </section>
+  );
+}
+
 function AkDetail({ app, v, data, saveOwn }) {
   const cur = v.currency;
   const methods = v.methods || [];
@@ -1776,6 +1866,8 @@ function AkDetail({ app, v, data, saveOwn }) {
           {v.news && <p className="ak-prose"><b>Nieuws:</b> {v.news}</p>}
         </section>
       )}
+
+      <AkPriceChart v={v} />
 
       {hist.length > 0 && (
         <section className="ak-card">
